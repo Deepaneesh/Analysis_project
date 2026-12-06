@@ -1,0 +1,1174 @@
+---
+title: "Fixed Effects, Random Effects and Mixed Effects Models"
+output: github_document
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Fixed Effects, Random Effects and Mixed Effects Models
+
+## 1. Objective
+
+In this notebook, we will practice four important approaches for panel
+and hierarchical data:
+
+1. **Pooled Ordinary Least Squares (Pooled OLS)**
+2. **Fixed Effects (FE) Model**
+3. **Random Effects (RE) Model**
+4. **Mixed Effects Model**
+
+We will use a simulated country-year dataset.
+
+The main objective is not only to learn the R syntax, but also to
+understand:
+
+- What variation each model uses
+- What the country effect means
+- The difference between fixed and random effects
+- How the Hausman test helps compare FE and RE
+- How mixed models allow random intercepts and random slopes
+
+------------------------------------------------------------------------
+
+## 2. Load Packages
+
+```{r message=FALSE, warning=FALSE}
+# Install packages if required
+# install.packages(c("dplyr", "ggplot2", "plm", "lme4", "broom"))
+
+library(dplyr)
+library(ggplot2)
+library(plm)
+library(lme4)
+library(broom)
+options(scipen = 999)
+```
+
+------------------------------------------------------------------------
+
+# 3. Generate the Panel Dataset
+
+We will create data for:
+
+- 20 countries
+- 10 years
+- 2015–2024
+- 200 observations
+
+Our dependent variable will be `gdp`.
+
+The explanatory variables will be:
+
+- `investment`
+- `education`
+- `unemployment`
+- `inflation`
+- `exports`
+
+```{r}
+set.seed(123)
+
+# ---------------------------------------------------------
+# Countries
+# ---------------------------------------------------------
+
+countries <- c(
+  "India",
+  "China",
+  "Japan",
+  "South_Korea",
+  "Indonesia",
+  "Australia",
+  "Germany",
+  "France",
+  "UK",
+  "Italy",
+  "Spain",
+  "Netherlands",
+  "Canada",
+  "USA",
+  "Mexico",
+  "Brazil",
+  "South_Africa",
+  "Nigeria",
+  "Turkey",
+  "Saudi_Arabia"
+)
+
+# ---------------------------------------------------------
+# Years
+# ---------------------------------------------------------
+
+years <- 2015:2024
+
+# ---------------------------------------------------------
+# Create country-year combinations
+# (stringsAsFactors = FALSE keeps country names as characters)
+# ---------------------------------------------------------
+
+df <- expand.grid(
+  country = countries,
+  year = years,
+  stringsAsFactors = FALSE
+)
+
+df <- df %>%
+  arrange(country, year)
+
+rownames(df) <- NULL
+
+dim(df)
+```
+
+At this point we should have:
+
+``` text
+200 rows
+2 columns (country, year)
+```
+
+After all variables are generated (before the final selection step),
+the dataset should have 11 columns.
+
+------------------------------------------------------------------------
+
+# 4. Add Region
+
+Each country will belong to a region.
+
+```{r}
+region_map <- c(
+  India = "Asia",
+  China = "Asia",
+  Japan = "Asia",
+  South_Korea = "Asia",
+  Indonesia = "Asia",
+  Australia = "Oceania",
+  Germany = "Europe",
+  France = "Europe",
+  UK = "Europe",
+  Italy = "Europe",
+  Spain = "Europe",
+  Netherlands = "Europe",
+  Canada = "North_America",
+  USA = "North_America",
+  Mexico = "North_America",
+  Brazil = "South_America",
+  South_Africa = "Africa",
+  Nigeria = "Africa",
+  Turkey = "Asia",
+  Saudi_Arabia = "Asia"
+)
+
+# Index the named vector by character country names (not factor codes)
+df$region <- unname(region_map[df$country])
+
+df$region <- factor(df$region)
+df$country <- factor(df$country)
+```
+
+------------------------------------------------------------------------
+
+# 5. Generate Country-Specific Effects
+
+Every country has characteristics that are not directly included in our
+explanatory variables.
+
+For example:
+
+- institutional quality
+- geography
+- infrastructure
+- culture
+- long-term economic structure
+
+We will represent these using a **country-specific effect**.
+
+```{r}
+country_effect <- rnorm(
+  length(countries),
+  mean = 0,
+  sd = 8
+)
+
+names(country_effect) <- countries
+
+df$country_effect <- country_effect[
+  as.character(df$country)
+]
+```
+
+Each country therefore has its own underlying effect.
+
+For example:
+
+```{r}
+head(
+  data.frame(
+    country = names(country_effect),
+    effect = country_effect
+  )
+)
+```
+
+------------------------------------------------------------------------
+
+# 6. Generate Year Effects
+
+Economic conditions can also change over time.
+
+For example:
+
+- economic growth
+- global recessions
+- technological changes
+- policy changes
+
+We therefore introduce a year-specific effect.
+
+```{r}
+year_effect <- seq(
+  from = 0,
+  to = 4.5,
+  length.out = length(years)
+)
+
+names(year_effect) <- years
+
+df$year_effect <- year_effect[
+  as.character(df$year)
+]
+```
+
+------------------------------------------------------------------------
+
+# 7. Generate Independent Variables
+
+## Investment
+
+```{r}
+df$investment <- round(
+  runif(nrow(df), 15, 40) +
+    df$country_effect * 0.3 +
+    rnorm(nrow(df), 0, 2),
+  2
+)
+```
+
+## Education
+
+```{r}
+df$education <- round(
+  runif(nrow(df), 50, 90) +
+    df$country_effect * 0.2 +
+    rnorm(nrow(df), 0, 3),
+  2
+)
+```
+
+## Unemployment
+
+```{r}
+df$unemployment <- round(
+  runif(nrow(df), 3, 15) -
+    df$country_effect * 0.1 +
+    rnorm(nrow(df), 0, 1),
+  2
+)
+```
+
+## Inflation
+
+```{r}
+df$inflation <- round(
+  runif(nrow(df), 1, 10) +
+    rnorm(nrow(df), 0, 1),
+  2
+)
+```
+
+## Exports
+
+```{r}
+df$exports <- round(
+  runif(nrow(df), 20, 80) +
+    df$country_effect * 0.5 +
+    rnorm(nrow(df), 0, 5),
+  2
+)
+```
+
+------------------------------------------------------------------------
+
+# 8. Generate GDP
+
+We will create GDP using a known data-generating process.
+
+```{r}
+df$gdp <-
+  50 +
+  1.8 * df$investment +
+  0.6 * df$education -
+  0.9 * df$unemployment -
+  0.4 * df$inflation +
+  0.5 * df$exports +
+  df$country_effect +
+  df$year_effect +
+  rnorm(nrow(df), 0, 5)
+```
+
+Conceptually, our data-generating process is:
+
+$$GDP_{it} = \beta_0 + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \alpha_i + \lambda_t + \varepsilon_{it}$$
+
+where:
+
+- $i$ = country
+- $t$ = year
+- $\alpha_i$ = country-specific effect
+- $\lambda_t$ = year-specific effect
+- $\varepsilon_{it}$ = random error
+
+------------------------------------------------------------------------
+
+# 9. Select Final Variables
+
+```{r}
+df <- df %>%
+  select(
+    country,
+    region,
+    year,
+    gdp,
+    investment,
+    education,
+    unemployment,
+    inflation,
+    exports
+  )
+```
+
+Check the data:
+
+```{r}
+head(df)
+```
+
+```{r}
+str(df)
+```
+
+```{r}
+summary(df)
+```
+
+Check the dimensions:
+
+```{r}
+dim(df)
+```
+
+Expected:
+
+``` text
+200 observations
+9 variables
+```
+
+------------------------------------------------------------------------
+
+# 10. Understand the Panel Structure
+
+Each country appears multiple times.
+
+```{r}
+table(df$country)
+```
+
+Each country should have:
+
+``` text
+10 observations
+```
+
+Each year should contain:
+
+```{r}
+table(df$year)
+```
+
+There should be:
+
+``` text
+20 countries per year
+```
+
+This is a **balanced panel** because every country has observations for
+every year.
+
+------------------------------------------------------------------------
+
+# 11. Explore GDP
+
+```{r}
+ggplot(
+  df,
+  aes(
+    x = year,
+    y = gdp,
+    group = country,
+    color = country
+  )
+) +
+  geom_line() +
+  labs(
+    title = "GDP by Country Over Time",
+    x = "Year",
+    y = "GDP"
+  ) +
+  theme(
+    legend.position = "bottom"
+  )
+```
+
+The lines represent individual countries.
+
+This is useful because panel models are designed to handle observations
+that belong to the same entity over time.
+
+------------------------------------------------------------------------
+
+# 12. Pooled OLS
+
+Before using panel models, we will start with ordinary least squares.
+
+The pooled model ignores the fact that observations belong to different
+countries.
+
+**Model equation:**
+
+$$GDP_{it} = \beta_0 + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \varepsilon_{it}$$
+
+```{r}
+model_pool <- lm(
+  gdp ~ investment +
+    education +
+    unemployment +
+    inflation +
+    exports,
+  data = df
+)
+
+summary(model_pool)
+```
+
+The important limitation is that it does not explicitly control for
+unobserved country-specific characteristics.
+
+------------------------------------------------------------------------
+
+# 13. Fixed Effects Model
+
+Now we use a Fixed Effects model.
+
+**Model equation:**
+
+$$GDP_{it} = \alpha_i + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} +\beta_6 \text{year}_{i}+ \varepsilon_{it}$$
+
+```{r}
+model_fe <- plm(
+  gdp ~ investment +
+    education +
+    unemployment +
+    inflation +
+    year+
+    exports,
+  data = df,
+  index = c("country"),
+  model = "within"
+)
+
+print(summary(model_fe))
+print("---------- Country Specific Effects: -----------------------------------------------")
+fixef(
+  model_fe,
+  type = "level"
+)
+```
+
+## What does Fixed Effects do?
+
+The Fixed Effects model controls for **time-invariant characteristics of
+each country**.
+
+For example, suppose India has some characteristic that does not change
+much over time.
+
+Fixed Effects controls for that characteristic even if we do not
+directly observe it.
+
+The important idea is:
+
+> Fixed Effects estimates the relationship using variation **within
+> countries over time**.
+
+For example:
+
+> When India's investment changes over time, how does India's GDP
+> change?
+
+rather than simply:
+
+> Do countries with higher investment have higher GDP?
+
+------------------------------------------------------------------------
+
+# 14. Random Effects Model
+
+Now estimate the Random Effects model.
+
+**Model equation:**
+
+$$GDP_{it} = \beta_0 + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it}+\beta_6 \text{year}_{i} + u_i + \varepsilon_{it}$$
+
+```{r}
+model_re <- plm(
+  gdp ~ investment +
+    education +
+    unemployment +
+    inflation +
+    year+
+    exports,
+  data = df,
+  index = c("country"),
+  model = "random"
+)
+
+print(summary(model_re))
+print(" ")
+print("---------- Country Specific Effects: -----------------------------------------------")
+print(" ")
+ranef(model_re)
+```
+
+The Random Effects model treats the country-specific effect as a random
+component.
+
+where:
+
+- $u_i$ = country-specific random effect
+- $\varepsilon_{it}$ = observation-specific error
+
+------------------------------------------------------------------------
+
+# 15. Fixed Effects vs Random Effects
+
+The central difference is the assumption about the relationship between
+the country effect and the explanatory variables.
+
+### Fixed Effects
+
+The country-specific effect may be correlated with the explanatory
+variables.
+
+$$\text{Cov}(\alpha_i, X_{it}) \neq 0$$
+
+### Random Effects
+
+The country-specific effect is assumed to be uncorrelated with the
+explanatory variables.
+
+$$\text{Cov}(u_i, X_{it}) = 0$$
+
+This assumption is extremely important.
+
+------------------------------------------------------------------------
+
+# 16. Hausman Test
+
+The Hausman test helps compare Fixed Effects and Random Effects.
+
+Both models use the same specification, so the coefficients being
+compared are directly comparable.
+
+```{r}
+hausman_test <- phtest(
+  model_fe,
+  model_re
+)
+
+hausman_test
+```
+
+The hypotheses are:
+
+### Null hypothesis
+
+Random Effects is appropriate.
+
+$$H_0: \text{Cov}(u_i, X_{it}) = 0$$
+
+### Alternative hypothesis
+
+Random Effects is inconsistent, so Fixed Effects is preferred.
+
+$$H_1: \text{Cov}(u_i, X_{it}) \neq 0$$
+
+A common interpretation is:
+
+``` text
+p-value < 0.05
+    -> Reject H0
+    -> Prefer Fixed Effects
+
+p-value >= 0.05
+    -> Fail to reject H0
+    -> Random Effects may be appropriate
+```
+
+Do not interpret the test as simply saying:
+
+> "FE is always better."
+
+It is testing an important assumption behind Random Effects.
+
+------------------------------------------------------------------------
+
+# 17. Fixed Effects with Year Effects
+
+Country effects are not the only possible source of unobserved
+heterogeneity.
+
+There can also be common shocks affecting all countries in a particular
+year.
+
+We can include year effects.
+
+**Model equation:**
+
+$$GDP_{it} = \alpha_i + \lambda_t + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \varepsilon_{it}$$
+
+```{r}
+model_fe_year <- plm(
+  gdp ~ investment +
+    education +
+    unemployment +
+    inflation +
+    exports +
+    factor(year),
+  data = df,
+  index = c("country", "year"),
+  model = "within"
+)
+
+summary(model_fe_year)
+```
+
+Now we are controlling for:
+
+- country-specific effects
+- year-specific effects
+
+This is commonly called a **two-way Fixed Effects model**.
+
+where:
+
+- $\alpha_i$ = country effect
+- $\lambda_t$ = year effect
+
+------------------------------------------------------------------------
+
+# 18. Mixed Effects Models
+
+Now we move to a different framework.
+
+Mixed Effects models combine:
+
+- **fixed effects**
+- **random effects**
+
+We use the `lme4` package, which is already loaded in Section 2.
+
+**Model equation:**
+
+$$GDP_{it} = (\beta_0 + u_{0i}) + (\beta_{\text{Year}} + u_{1i})\,\text{Year}_{it} + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \varepsilon_{it}$$
+
+```{r}
+model_mixed <- lmer(
+  gdp ~ investment +
+    education +
+    unemployment +
+    inflation +
+    exports +
+    year +
+    (1 + year | country),
+  data = df
+)
+
+print(summary(model_mixed))
+
+print(ranef(model_mixed)$country)
+```
+
+where:
+
+- $\beta_0$ = overall intercept
+- $u_{0i}$ = country-specific random intercept
+- $\beta_{\text{Year}}$ = overall year slope
+- $u_{1i}$ = country-specific random year slope
+- $\beta_1,\ldots,\beta_5$ = common slopes across countries
+- $\varepsilon_{it}$ = residual
+
+The key part is:
+
+**Country intercept:**
+
+$$\beta_0 + u_{0i}$$
+
+**Country year slope:**
+
+$$\beta_{\text{Year}} + u_{1i}$$
+
+------------------------------------------------------------------------
+
+# Panel Data Models — Equations, Explanation, and Model Selection
+
+Suppose we have GDP data for multiple countries observed over multiple years.
+
+The general notation is:
+
+- $i$ = country
+- $t$ = year
+- $GDP_{it}$ = GDP of country $i$ in year $t$
+- $\text{Investment}_{it}$ = investment
+- $\text{Education}_{it}$ = education
+- $\text{Unemployment}_{it}$ = unemployment
+- $\text{Inflation}_{it}$ = inflation
+- $\text{Exports}_{it}$ = exports
+
+---
+
+## 1. Pooled OLS
+
+### Equation
+
+$$GDP_{it} = \beta_0 + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \varepsilon_{it}$$
+
+### Explanation
+
+Pooled OLS treats all countries as if they follow **one common regression relationship**.
+
+There is:
+
+- One common intercept.
+- One common investment effect.
+- One common education effect.
+- One common unemployment effect.
+- One common inflation effect.
+- One common exports effect.
+
+For example, the investment coefficient $\beta_1$ is assumed to be the same for India, USA, Germany, Japan, etc.
+
+### Why select Pooled OLS?
+
+We use pooled OLS as a **baseline model** when we initially want to assume that countries do not have important systematic differences.
+
+The assumption is essentially:
+
+> "All countries can be described by one common regression equation."
+
+---
+
+## 2. Fixed Effects Model
+
+### Equation
+
+$$GDP_{it} = \alpha_i + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \varepsilon_{it}$$
+
+Here, $\alpha_i$ is the **country-specific fixed effect**.
+
+Therefore:
+
+$$\alpha_{\text{India}} \neq \alpha_{\text{USA}}$$
+
+The intercept can be different for every country, but the slopes are common.
+
+### Explanation
+
+Fixed Effects allows each country to have its own baseline level of GDP.
+
+For example, countries may have permanent characteristics such as:
+
+- geography
+- historical development
+- institutions
+- infrastructure
+- natural resources
+- long-term economic structure
+
+These characteristics may affect GDP but may not be directly included in our dataset.
+
+The Fixed Effects model controls for these **time-invariant country-specific characteristics**.
+
+The important idea is:
+
+> We compare a country with itself over time.
+
+For example:
+
+$$GDP_{\text{India},2015} \rightarrow GDP_{\text{India},2016} \rightarrow \cdots \rightarrow GDP_{\text{India},2024}$$
+
+rather than simply comparing India with the USA.
+
+### Why select Fixed Effects?
+
+We select Fixed Effects when:
+
+> "Countries are different, and those country-specific differences may be related to our explanatory variables."
+
+For example, countries with better infrastructure may also have higher investment. If infrastructure is not directly measured, Fixed Effects can control for its time-invariant component through the country effect.
+
+### Main characteristic
+
+**Different country intercepts, common slopes.**
+
+---
+
+## 3. Random Effects Model
+
+### Equation
+
+$$GDP_{it} = \beta_0 + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + u_i + \varepsilon_{it}$$
+
+Here:
+
+- $\beta_0$ = overall intercept
+- $u_i$ = country-specific random effect
+- $\varepsilon_{it}$ = observation-level error
+
+The country effect is therefore:
+
+$$u_i \sim N(0, \sigma_u^2)$$
+
+### Explanation
+
+Random Effects also recognizes that countries are different.
+
+However, instead of estimating a completely separate fixed intercept for every country, we treat the country-specific differences as **random deviations from the overall intercept**.
+
+For example:
+
+$$\text{Country Intercept}_i = \beta_0 + u_i$$
+
+So India, USA, Germany, etc. can have different intercepts.
+
+But the slopes remain common.
+
+### Important assumption
+
+The major assumption is:
+
+$$\text{Cov}(u_i, X_{it}) = 0$$
+
+This means the country-specific random effect should be **uncorrelated with the explanatory variables**.
+
+### Why select Random Effects?
+
+We select Random Effects when:
+
+> "Countries have their own random differences, but those differences are assumed to be unrelated to the explanatory variables."
+
+Random Effects is also useful when:
+
+- We want to generalize beyond the observed countries.
+- We want to estimate time-invariant variables.
+- We want a more efficient model when the RE assumptions are reasonable.
+
+### Fixed Effects vs Random Effects
+
+The key difference is the assumption about the country effect.
+
+**Fixed Effects:**
+
+$$\text{Cov}(\alpha_i, X_{it}) \neq 0$$
+
+The country-specific effect may be correlated with the explanatory variables.
+
+**Random Effects:**
+
+$$\text{Cov}(u_i, X_{it}) = 0$$
+
+The country-specific effect is assumed to be uncorrelated with the explanatory variables.
+
+The Hausman test is commonly used to help compare FE and RE.
+
+---
+
+## 4. Mixed Effects Model
+
+The Mixed Effects model combines **fixed effects and random effects**.
+
+In our model, we allow:
+
+- A common fixed effect for the explanatory variables.
+- A random intercept for each country.
+- A random year slope for each country.
+
+### Equation
+
+$$GDP_{it} = (\beta_0 + u_{0i}) + (\beta_{\text{Year}} + u_{1i})\,\text{Year}_{it} + \beta_1 \text{Investment}_{it} + \beta_2 \text{Education}_{it} + \beta_3 \text{Unemployment}_{it} + \beta_4 \text{Inflation}_{it} + \beta_5 \text{Exports}_{it} + \varepsilon_{it}$$
+
+This can be understood as:
+
+$$\text{Country Intercept}_i = \beta_0 + u_{0i}$$
+
+and
+
+$$\text{Country Year Slope}_i = \beta_{\text{Year}} + u_{1i}$$
+
+### Explanation
+
+This model allows countries to differ in **two ways**:
+
+### 1. Different baseline levels
+
+Each country can have its own intercept:
+
+$$\beta_0 + u_{0i}$$
+
+For example:
+
+- India has one baseline.
+- USA has another baseline.
+- Germany has another baseline.
+
+### 2. Different time trends
+
+Each country can have its own year slope:
+
+$$\beta_{\text{Year}} + u_{1i}$$
+
+Therefore, GDP does not have to increase at exactly the same rate in every country.
+
+For example:
+
+$$\text{Year Slope}_{\text{India}} = \beta_{\text{Year}} + u_{1,\text{India}}$$
+
+$$\text{Year Slope}_{\text{USA}} = \beta_{\text{Year}} + u_{1,\text{USA}}$$
+
+$$\text{Year Slope}_{\text{Germany}} = \beta_{\text{Year}} + u_{1,\text{Germany}}$$
+
+### Why select Mixed Effects?
+
+We select Mixed Effects when:
+
+> "Countries have different baseline levels and may also have different time trends, but we still want to estimate common population-level relationships."
+
+This is particularly useful for hierarchical or grouped data.
+
+The model also performs **partial pooling**, meaning that country-specific estimates are informed by both:
+
+- that country's own data
+- information from the overall dataset
+
+This generally gives more stable estimates than fitting completely separate models when each country has limited observations.
+
+### Main characteristic
+
+**Random intercept + random slope.**
+
+In our case:
+
+$$(1 + \text{Year} \mid \text{Country})$$
+
+means:
+
+- $1$ → random country intercept
+- $\text{Year}$ → random country year slope
+
+---
+
+## 5. Separate Country-wise Linear Models
+
+Instead of using one panel model, we can fit a completely separate regression model for every country.
+
+### General equation
+
+For country $i$:
+
+$$GDP_{it} = \alpha_i + \beta_{1i} \text{Investment}_{it} + \beta_{2i} \text{Education}_{it} + \beta_{3i} \text{Unemployment}_{it} + \beta_{4i} \text{Inflation}_{it} + \beta_{5i} \text{Exports}_{it} + \varepsilon_{it}$$
+
+The important difference is that **every coefficient can vary by country**.
+
+For example:
+
+$$GDP_{\text{India},t} = \alpha_{\text{India}} + \beta_{1,\text{India}} \text{Investment}_{\text{India},t} + \cdots + \varepsilon_{\text{India},t}$$
+
+while:
+
+$$GDP_{\text{USA},t} = \alpha_{\text{USA}} + \beta_{1,\text{USA}} \text{Investment}_{\text{USA},t} + \cdots + \varepsilon_{\text{USA},t}$$
+
+Therefore:
+
+$$\beta_{1,\text{India}} \neq \beta_{1,\text{USA}}$$
+
+### Explanation
+
+This approach gives every country its **own complete regression equation**.
+
+Therefore, unlike Fixed Effects or Random Effects, we are not forcing the investment, education, unemployment, inflation, or exports effects to be common across countries.
+
+### Why select Separate LMs?
+
+We select separate models when:
+
+> "We believe each country may have a completely different economic relationship and we want to study each country independently."
+
+This can be useful for:
+
+- country-specific analysis
+- country-specific forecasting
+- comparing economic relationships
+- exploratory analysis
+- understanding how coefficients differ across countries
+
+### Main disadvantage
+
+If we have only a small number of observations per country, separate models can become unstable.
+
+For example, if we have:
+
+- 20 countries
+- 10 years per country
+
+then each country has only 10 observations.
+
+If we estimate many coefficients from only 10 observations, the estimates can have:
+
+- large standard errors
+- low statistical power
+- unstable coefficients
+- high risk of overfitting
+
+This is one reason Mixed Effects models are often attractive: they allow country-specific differences while **partially pooling information across countries**.
+
+---
+
+## 6. Comparing the Models
+
+| Model | Country Intercept | Country-Specific Slopes | Common Slopes |
+|---|---|---|---|
+| Pooled OLS | Same | None | All |
+| Fixed Effects | Different, fixed | None | All |
+| Random Effects | Different, random | None | All |
+| Mixed Effects | Different, random | Year slope, random | Investment, Education, Unemployment, Inflation, Exports |
+| Separate LM | Different | Different for every variable | None |
+
+---
+
+## 7. The Main Conceptual Difference
+
+### Pooled OLS
+
+> "All countries follow the same regression equation."
+
+$$\text{Same intercept + same slopes}$$
+
+---
+
+### Fixed Effects
+
+> "Countries have different permanent characteristics, so give each country its own fixed intercept."
+
+$$\text{Different fixed intercepts + same slopes}$$
+
+---
+
+### Random Effects
+
+> "Countries have different random characteristics, but those characteristics are assumed to be unrelated to the explanatory variables."
+
+$$\text{Different random intercepts + same slopes}$$
+
+---
+
+### Mixed Effects
+
+> "Countries have different baseline levels and different time trends."
+
+$$\text{Random intercepts + random slopes}$$
+
+---
+
+### Separate Linear Models
+
+> "Every country can have its own completely different regression relationship."
+
+$$\text{Different intercepts + different slopes}$$
+
+---
+
+## 8. Simple Model Selection Logic
+
+The progression can be understood like this:
+
+### Step 1 — Pooled OLS
+
+Start with:
+
+> "Assume all countries behave similarly."
+
+↓
+
+### Step 2 — Fixed Effects
+
+If country-specific characteristics are important and potentially correlated with the explanatory variables:
+
+> "Give each country its own fixed intercept."
+
+↓
+
+### Step 3 — Random Effects
+
+If country-specific effects are better treated as random and are assumed to be uncorrelated with the explanatory variables:
+
+> "Use random country effects."
+
+↓
+
+### Step 4 — Mixed Effects
+
+If countries may also have different time trends:
+
+> "Allow both random intercepts and random slopes."
+
+↓
+
+### Step 5 — Separate LMs
+
+If we want every country to have a completely independent relationship:
+
+> "Fit one regression model per country."
+
+---
+
+## 9. Easy Way to Remember
+
+| Model | Think |
+|---|---|
+| Pooled OLS | **Everyone is the same** |
+| Fixed Effects | **Countries are different, control for their fixed differences** |
+| Random Effects | **Countries are different, but differences are random** |
+| Mixed Effects | **Countries differ in baseline and time trend** |
+| Separate LM | **Every country gets its own model** |
+
+The key progression is:
+
+$$\text{Pooled} \rightarrow \text{Fixed/Random Effects} \rightarrow \text{Mixed Effects} \rightarrow \text{Separate Models}$$
+
+As we move from left to right, we allow **more country-specific variation** in the model.
