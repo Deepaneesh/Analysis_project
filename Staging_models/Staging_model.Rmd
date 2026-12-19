@@ -1,0 +1,973 @@
+---
+title: "OLS vs 2SLS vs 3SLS: A Workflow for Endogenous Marketing Variables"
+author: "Deepaneesh"
+date: "`r Sys.Date()`"
+output: github_document
+---
+
+# Introduction
+
+This document explains the difference between OLS, 2SLS, and 3SLS
+using one simulated marketing dataset.
+
+We will move step by step from:
+
+1. Data generation
+2. Data exploration
+3. Correlation analysis
+4. OLS
+5. Endogeneity
+6. Control-function approach
+7. 2SLS
+8. Hausman/Durbin-Wu-Hausman test
+9. 3SLS
+10. 2SLS vs 3SLS Hausman test
+11. Model comparison
+12. Prediction
+13. Final interpretation
+
+## 1. Load packages
+
+```{r setup}
+# Load all packages required for the analysis.
+# These packages are used for regression, instrumental variables,
+# system estimation, diagnostics, correlation plots, and visualization.
+
+library(AER)
+library(systemfit)
+library(lmtest)
+library(car)
+library(sandwich)
+library(corrplot)
+library(ggplot2)
+library(knitr)
+```
+
+## 2. Create the dataset
+
+First, we create one simulated weekly marketing dataset.
+
+The dataset contains variables such as:
+
+- TV spend
+- Digital spend
+- Promotion
+- Distribution
+- Price
+- Competitor price
+- Competitor advertising spend
+- Seasonality
+- Sales
+
+We also introduce an unobserved demand shock.
+
+The purpose of this hidden variable is to create a situation where
+price becomes correlated with the error term in the sales equation.
+This allows us to demonstrate why OLS can become biased and why
+instrumental-variable methods such as 2SLS can be useful.
+
+```{r data-generation}
+set.seed(123)
+
+n <- 300
+
+df <- data.frame(
+  week = 1:n,
+  tv_spend = runif(n, 20, 100),
+  digital_spend = runif(n, 10, 80),
+  promotion = runif(n, 0, 20),
+  distribution = runif(n, 60, 100),
+  competitor_price = runif(n, 80, 120),
+  competitor_ad_spend = runif(n, 20, 100),
+  seasonality = sin(2 * pi * (1:n) / 52)
+)
+
+# Unobserved demand shock.
+# This variable is intentionally NOT included in the final model.
+
+unobserved_demand <- rnorm(n, 0, 1)
+
+# Price equation.
+# The hidden demand shock affects price, creating endogeneity.
+
+df$price <- 100 +
+  0.40 * df$competitor_price +
+  0.03 * df$competitor_ad_spend -
+  5 * unobserved_demand +
+  rnorm(n, 0, 2)
+
+# Sales equation.
+# The same hidden demand shock also affects sales.
+
+df$sales <- 5000 -
+  35 * df$price +
+  20 * df$tv_spend +
+  25 * df$digital_spend +
+  60 * df$promotion +
+  30 * df$distribution +
+  300 * df$seasonality +
+  800 * unobserved_demand +
+  rnorm(n, 0, 150)
+
+head(df)
+```
+
+## 3. Train-test split
+
+We use the first 240 observations for model estimation and
+the final 60 observations for out-of-sample evaluation.
+
+```{r train-test}
+train <- df[1:240, ]
+test  <- df[241:300, ]
+
+nrow(train)
+nrow(test)
+```
+
+## 4. Explore the data
+
+Before fitting any model, we inspect the structure and summary
+statistics of the variables.
+
+```{r data-check}
+str(train)
+
+summary(train)
+```
+
+## 5. Correlation analysis
+
+Correlation analysis helps us understand the linear relationships
+between the variables.
+
+However, correlation alone cannot establish causality and cannot
+determine whether a variable is endogenous.
+
+```{r correlation}
+cor_matrix <- cor(
+  train[, c(
+    "sales",
+    "price",
+    "tv_spend",
+    "digital_spend",
+    "promotion",
+    "distribution",
+    "competitor_price",
+    "competitor_ad_spend"
+  )]
+)
+
+round(cor_matrix, 2)
+```
+
+```{r correlation-plot}
+corrplot(
+  cor_matrix,
+  method = "color",
+  type = "upper",
+  tl.col = "black",
+  tl.srt = 45
+)
+```
+
+## 6. Ordinary Least Squares
+
+We first estimate a standard OLS regression.
+
+The model assumes that the explanatory variables are uncorrelated
+with the error term.
+
+The main equation is:
+
+Sales = β0 + β1 Price + β2 TV + β3 Digital + β4 Promotion
+        + β5 Distribution + β6 Seasonality + Error
+
+A key concern is `price`.
+
+Because price is affected by the unobserved demand shock and the
+same shock affects sales, price can be correlated with the error
+term in the sales equation.
+
+This violates the OLS exogeneity assumption.
+
+```{r ols}
+ols_model <- lm(
+  sales ~ price +
+    tv_spend +
+    digital_spend +
+    promotion +
+    distribution +
+    seasonality,
+  data = train
+)
+
+summary(ols_model)
+```
+
+## 7. OLS diagnostics
+
+We inspect the residuals and basic diagnostic plots.
+
+```{r ols-diagnostics}
+par(mfrow = c(2, 2))
+
+plot(ols_model)
+
+par(mfrow = c(1, 1))
+```
+
+We can also use heteroskedasticity-robust standard errors.
+
+```{r robust-se}
+coeftest(
+  ols_model,
+  vcov. = vcovHC(ols_model, type = "HC1")
+)
+```
+
+## 8. Understanding endogeneity
+
+An explanatory variable is endogenous when it is correlated with
+the error term.
+
+In this example, `price` is the suspected endogenous variable.
+
+Conceptually:
+
+Price ↔ Unobserved demand shock ↔ Sales
+
+Therefore:
+
+Cov(Price, Error) ≠ 0
+
+When this occurs, the OLS coefficient for price can be biased
+and OLS is generally inconsistent.
+
+To investigate this formally, we can use a control-function approach.
+
+## 9. First-stage regression
+
+The first stage predicts the endogenous variable using instruments
+and other exogenous variables.
+
+Here, `competitor_price` and `competitor_ad_spend` are used as
+instruments for `price`.
+
+```{r first-stage}
+first_stage <- lm(
+  price ~
+    competitor_price +
+    competitor_ad_spend +
+    tv_spend +
+    digital_spend +
+    promotion +
+    distribution +
+    seasonality,
+  data = train
+)
+
+summary(first_stage)
+```
+
+The fitted values represent the component of price that can be
+explained by the instruments and exogenous variables.
+
+The residual represents the unexplained component of price.
+
+```{r first-stage-residuals}
+v_hat <- residuals(first_stage)
+
+head(v_hat)
+```
+
+## 10. Control-function endogeneity test
+
+We include the first-stage residual in the structural sales equation.
+
+The logic is:
+
+- If the residual is insignificant, there is no strong evidence
+  that price is endogenous.
+- If the residual is significant, it provides evidence that price
+  is endogenous.
+
+```{r control-function}
+endog_test <- lm(
+  sales ~
+    price +
+    tv_spend +
+    digital_spend +
+    promotion +
+    distribution +
+    seasonality +
+    v_hat,
+  data = train
+)
+
+coeftest(
+  endog_test,
+  vcov. = vcovHC(endog_test, type = "HC1")
+)
+```
+
+The hypothesis for the coefficient of `v_hat` is:
+
+H0: Price is exogenous.
+
+H1: Price is endogenous.
+
+If the p-value for `v_hat` is below 0.05, we reject H0 and conclude
+that there is evidence of endogeneity.
+
+## 11. Two-Stage Least Squares
+
+When an explanatory variable is endogenous, instrumental variables
+can be used.
+
+2SLS works in two stages.
+
+### Stage 1
+
+Predict the endogenous variable using valid instruments.
+
+### Stage 2
+
+Use the predicted component of the endogenous variable in the
+structural equation.
+
+We can estimate the complete procedure using `ivreg()`.
+
+```{r 2sls}
+iv_model <- ivreg(
+  sales ~
+    price +
+    tv_spend +
+    digital_spend +
+    promotion +
+    distribution +
+    seasonality |
+    competitor_price +
+    competitor_ad_spend +
+    tv_spend +
+    digital_spend +
+    promotion +
+    distribution +
+    seasonality,
+  data = train
+)
+
+summary(iv_model, diagnostics = TRUE)
+```
+
+## 12. Interpreting the 2SLS diagnostics
+
+The `ivreg()` diagnostics provide tests related to the quality of
+the instrumental-variable specification.
+
+One important diagnostic is the Wu-Hausman test.
+
+The hypotheses are:
+
+H0: The suspected endogenous variable is actually exogenous. ( Price is not affected by the outside variable)
+
+H1: The suspected endogenous variable is endogenous. ( Price is  affected by the outside variable)
+
+Therefore:
+
+- p-value < 0.05 → reject H0 → evidence of endogeneity.
+- p-value > 0.05 → fail to reject H0 → insufficient evidence of endogeneity.
+
+If there is strong evidence of endogeneity, an IV/2SLS approach is
+preferred over OLS, provided that the instruments are valid.
+
+## 13. Instrument relevance
+
+An instrument should be related to the endogenous variable.
+
+In our example, the first-stage model allows us to inspect whether
+the instruments explain price.
+
+```{r instrument-relevance}
+summary(first_stage)
+```
+
+The first-stage F-statistic is commonly inspected as a rough diagnostic
+for instrument strength.
+
+However, instrument validity requires more than simply having a strong
+first-stage relationship.
+
+An instrument should also satisfy the exclusion restriction: it should
+not affect the structural outcome through channels other than the
+endogenous variable.
+
+## 14. OLS versus 2SLS
+
+We can compare the main coefficients from OLS and 2SLS.
+
+```{r coefficient-comparison}
+comparison <- data.frame(
+  Variable = names(coef(ols_model)),
+  OLS = coef(ols_model),
+  TwoSLS = coef(iv_model)[names(coef(ols_model))]
+)
+
+kable(
+  comparison,
+  digits = 3,
+  caption = "OLS versus 2SLS coefficients"
+)
+```
+
+The difference between OLS and 2SLS coefficients can be informative,
+especially when endogeneity is suspected.
+
+However, coefficient differences alone are not a formal Hausman test.
+
+The formal endogeneity diagnostic should be considered together with
+the economic reasoning and instrument validity.
+
+## 15. System of equations
+
+We now move from a single structural equation to a system of equations.
+
+The system contains:
+
+1. A sales equation.
+2. A price equation.
+
+```{r system-equations}
+eq_sales <- sales ~
+  price +
+  tv_spend +
+  digital_spend +
+  promotion +
+  distribution +
+  seasonality
+
+eq_price <- price ~
+  competitor_price +
+  competitor_ad_spend
+
+eq_system <- list(
+  sales = eq_sales,
+  price = eq_price
+)
+```
+
+## 16. Define the instruments
+
+We provide the instruments to `systemfit`.
+
+```{r instruments}
+instruments <- ~
+  tv_spend +
+  digital_spend +
+  promotion +
+  distribution +
+  seasonality +
+  competitor_price +
+  competitor_ad_spend
+```
+
+## 17. Cross-equation residual correlation
+
+One reason to consider a system estimator such as 3SLS is that
+the disturbances across equations may be correlated.
+
+We first estimate the equations separately and inspect their residuals.
+
+```{r residual-correlation}
+sales_lm <- lm(
+  eq_sales,
+  data = train
+)
+
+price_lm <- lm(
+  eq_price,
+  data = train
+)
+
+res_sales <- residuals(sales_lm)
+res_price <- residuals(price_lm)
+
+r_cross <- cor(
+  res_sales,
+  res_price
+)
+
+r_cross
+```
+
+A correlation close to zero indicates little evidence of correlation
+between the equation disturbances.
+
+A larger absolute correlation indicates that the equations may contain
+common unobserved factors.
+
+This is one reason a system estimator can potentially gain efficiency.
+
+## 18. Estimate the system using 2SLS
+
+We now estimate the complete system using systemfit's 2SLS method.
+
+```{r systemfit-2sls}
+fit_2sls <- systemfit(
+  eq_system,
+  method = "2SLS",
+  inst = instruments,
+  data = train
+)
+
+summary(fit_2sls)
+```
+
+This is different from the earlier `ivreg()` model.
+
+The `ivreg()` model estimates one structural equation.
+
+The `systemfit()` model estimates the equations together as a system.
+
+## 19. Estimate the system using 3SLS
+
+Three-Stage Least Squares combines:
+
+- Instrumental-variable estimation
+- System estimation
+- Information about covariance between equation disturbances
+
+```{r systemfit-3sls}
+fit_3sls <- systemfit(
+  eq_system,
+  method = "3SLS",
+  inst = instruments,
+  data = train
+)
+
+summary(fit_3sls)
+```
+
+If the equation errors are correlated, 3SLS can use this
+cross-equation information to improve asymptotic efficiency.
+
+However, 3SLS relies on stronger assumptions than equation-by-equation
+2SLS.
+
+## 20. 2SLS versus 3SLS Hausman test
+
+This is an important distinction.
+
+The earlier Wu-Hausman test was used to investigate whether an
+individual explanatory variable was endogenous.
+
+Here we are comparing two system estimators:
+
+- 2SLS
+- 3SLS
+
+Both models must be estimated using `systemfit`.
+
+Therefore, we use:
+
+`hausman.systemfit()`
+
+```{r hausman-2sls-3sls}
+hausman_test <- hausman.systemfit(
+  fit_2sls,
+  fit_3sls
+)
+
+hausman_test
+```
+
+### Hypotheses
+
+For the `systemfit` Hausman test:
+
+**H0:** The exogenous variables are uncorrelated with all disturbance
+terms. Under H0, both 2SLS and 3SLS are consistent, while 3SLS is
+asymptotically more efficient. (3SLS is better)
+
+**H1:** The assumptions required for 3SLS consistency do not hold.
+Under the alternative, 2SLS remains consistent while 3SLS is
+inconsistent. (2SLS is better)
+
+Therefore:
+
+- p-value < 0.05 → reject H0 → evidence against the consistency of
+  3SLS → prefer 2SLS.
+- p-value > 0.05 → fail to reject H0 → no evidence against 3SLS
+  consistency → 3SLS can be preferred when its efficiency advantage
+  is relevant.
+
+Importantly, a p-value greater than 0.05 does **not** prove that
+3SLS is correct. It means that the test did not find evidence against
+the assumptions being tested.
+
+## 21. Important distinction between the two Hausman tests
+
+There are two different questions.
+
+### OLS versus IV / 2SLS
+
+The question is:
+
+> Is the suspected explanatory variable endogenous?
+
+```{r wu-hausman}
+summary(
+  iv_model,
+  diagnostics = TRUE
+)
+```
+
+The main hypotheses are:
+
+H0: The suspected variable is exogenous.
+
+H1: The suspected variable is endogenous.
+
+### 2SLS versus 3SLS
+
+The question is:
+
+> Are the assumptions required for 3SLS consistency supported?
+
+```{r systemfit-hausman}
+hausman.systemfit(
+  fit_2sls,
+  fit_3sls
+)
+```
+
+These two tests should not be confused.
+
+Also, we should **not** use:
+
+```{r incorrect-example, eval=FALSE}
+hausman.systemfit(
+  iv_model,
+  fit_3sls
+)
+```
+
+because `iv_model` is an `ivreg` object, while
+`hausman.systemfit()` expects the 2SLS and 3SLS results to both
+come from `systemfit()`.
+
+## 22. Compare coefficients across system estimators
+
+We can compare the system-level 2SLS and 3SLS coefficients.
+
+```{r system-coefficients}
+coef_2sls <- coef(fit_2sls)
+coef_3sls <- coef(fit_3sls)
+
+common_names <- intersect(
+  names(coef_2sls),
+  names(coef_3sls)
+)
+
+system_comparison <- data.frame(
+  Parameter = common_names,
+  TwoSLS = coef_2sls[common_names],
+  ThreeSLS = coef_3sls[common_names]
+)
+
+kable(
+  system_comparison,
+  digits = 3,
+  caption = "System 2SLS versus 3SLS coefficients"
+)
+```
+
+Small differences between 2SLS and 3SLS are not automatically a
+problem.
+
+The important question is whether the assumptions behind the estimators
+are appropriate for the research problem.
+
+## 23. Residual covariance from the 3SLS system
+
+The system estimator provides information about the estimated
+disturbance covariance matrix.
+
+```{r residual-covariance}
+fit_3sls$residCov
+```
+
+The off-diagonal elements represent the estimated covariance between
+equation disturbances.
+
+A non-zero covariance suggests that the equations may share
+unobserved factors.
+
+## 24. Model prediction
+
+We now generate predictions for the test period.
+
+For the single-equation OLS and 2SLS models, prediction is direct.
+
+```{r predictions-single}
+test$ols_pred <- predict(
+  ols_model,
+  newdata = test
+)
+
+test$iv_pred <- predict(
+  iv_model,
+  newdata = test
+)
+```
+
+For the system model, we obtain predictions for the sales equation.
+
+```{r predictions-system}
+predict_3sls <- predict(
+  fit_3sls,
+  newdata = test
+)
+
+names(predict_3sls)
+```
+
+Depending on the installed `systemfit` version, the prediction object
+can be structured differently. Therefore, inspect the returned object
+before selecting the sales-equation predictions.
+
+```{r inspect-predictions}
+str(predict_3sls)
+```
+
+## 25. Prediction error
+
+For a single vector of predictions, RMSE and MAE can be calculated as:
+
+```{r prediction-metrics}
+rmse <- function(actual, predicted) {
+  sqrt(mean((actual - predicted)^2))
+}
+
+mae <- function(actual, predicted) {
+  mean(abs(actual - predicted))
+}
+
+ols_rmse <- rmse(
+  test$sales,
+  test$ols_pred
+)
+
+ols_mae <- mae(
+  test$sales,
+  test$ols_pred
+)
+
+iv_rmse <- rmse(
+  test$sales,
+  test$iv_pred
+)
+
+iv_mae <- mae(
+  test$sales,
+  test$iv_pred
+)
+
+prediction_comparison <- data.frame(
+  Model = c("OLS", "2SLS"),
+  RMSE = c(ols_rmse, iv_rmse),
+  MAE = c(ols_mae, iv_mae)
+)
+
+kable(
+  prediction_comparison,
+  digits = 2,
+  caption = "Out-of-sample prediction performance"
+)
+```
+
+Prediction accuracy is not the only criterion for selecting an
+econometric model.
+
+A structurally valid model can be preferable even if its predictive
+performance is not the best.
+
+## 26. Visual comparison of OLS and 2SLS predictions
+
+```{r prediction-plot}
+plot_data <- data.frame(
+  week = test$week,
+  actual = test$sales,
+  OLS = test$ols_pred,
+  TwoSLS = test$iv_pred
+)
+
+ggplot(plot_data, aes(x = week)) +
+  geom_line(aes(y = actual, linetype = "Actual")) +
+  geom_line(aes(y = OLS, linetype = "OLS")) +
+  geom_line(aes(y = TwoSLS, linetype = "2SLS")) +
+  labs(
+    title = "Actual versus Model Predictions",
+    x = "Week",
+    y = "Sales",
+    linetype = "Series"
+  ) +
+  theme_minimal()
+```
+
+## 27. Overall model comparison
+
+The three approaches answer different questions.
+
+| Model | Main purpose |
+|---|---|
+| OLS | Estimate relationships under exogeneity |
+| 2SLS | Handle endogenous explanatory variables using instruments |
+| 3SLS | Estimate a system while exploiting cross-equation error covariance |
+
+The choice should therefore be based on the data-generating process,
+economic theory, identification, instrument validity, and the assumptions
+of each estimator.
+
+## 28. Practical decision framework
+
+The general workflow can be summarized as follows.
+
+### Step 1: Start with OLS
+
+Estimate the structural relationship using OLS.
+
+### Step 2: Ask whether endogeneity is theoretically possible
+
+For example, price may be affected by the same unobserved demand
+factors that affect sales.
+
+### Step 3: Test for endogeneity
+
+Use a Wu-Hausman/control-function approach.
+
+If there is evidence of endogeneity, OLS may be inconsistent.
+
+### Step 4: Check instruments
+
+An instrument should:
+
+1. Be relevant to the endogenous variable.
+2. Satisfy the exclusion restriction.
+3. Be defensible from an economic/business perspective.
+
+### Step 5: Estimate 2SLS
+
+Use IV/2SLS to address endogeneity.
+
+### Step 6: Consider a system model
+
+If multiple equations are structurally related, a system estimator
+such as 3SLS may be considered.
+
+### Step 7: Compare 2SLS and 3SLS
+
+Use `hausman.systemfit()` when comparing systemfit 2SLS and 3SLS.
+
+### Step 8: Select the estimator
+
+The final choice should consider:
+
+- Endogeneity
+- Instrument validity
+- Identification
+- Cross-equation error correlation
+- Model assumptions
+- Statistical diagnostics
+- Economic interpretation
+
+## 29. Important cautions
+
+### 1. Correlation does not prove endogeneity
+
+A correlation between two variables does not automatically mean that
+one variable is endogenous.
+
+Endogeneity is specifically related to correlation between an explanatory
+variable and the structural error term.
+
+### 2. A strong instrument is not necessarily a valid instrument
+
+Instrument relevance is necessary but not sufficient.
+
+The exclusion restriction is also required.
+
+### 3. A Hausman test does not replace economic reasoning
+
+Statistical tests should support, not replace, the theoretical justification
+for the model and instruments.
+
+### 4. 3SLS has stronger assumptions
+
+3SLS can gain efficiency when the system is correctly specified and the
+cross-equation covariance structure is useful.
+
+However, if the 3SLS assumptions fail, 3SLS can be inconsistent.
+
+### 5. Do not choose a model only because it has better R-squared
+
+For causal/econometric analysis, identification and consistency are more
+important than simply maximizing R-squared.
+
+## 30. Final summary
+
+The complete workflow is:
+
+```{r final-workflow}
+workflow <- data.frame(
+  Step = 1:7,
+  Method = c(
+    "OLS",
+    "Endogeneity test",
+    "First stage",
+    "2SLS",
+    "System 2SLS",
+    "System 3SLS",
+    "Hausman: 2SLS vs 3SLS"
+  ),
+  Purpose = c(
+    "Estimate the baseline structural relationship",
+    "Check whether the suspected variable is endogenous",
+    "Evaluate the relationship between instruments and endogenous variable",
+    "Estimate the structural equation using instrumental variables",
+    "Estimate the system equation-by-equation using IV",
+    "Estimate the system jointly using cross-equation information",
+    "Assess whether the stronger 3SLS assumptions are supported"
+  )
+)
+
+kable(
+  workflow,
+  caption = "Econometric modelling workflow"
+)
+```
+
+# Conclusion
+
+OLS is appropriate when the explanatory variables are exogenous.
+
+When an explanatory variable is endogenous, instrumental variables and
+2SLS provide a way to obtain consistent estimates under valid
+identification assumptions.
+
+When several equations form a system and their disturbances may be
+correlated, 3SLS can exploit cross-equation information and potentially
+improve efficiency.
+
+The key distinction is:
+
+**OLS vs 2SLS:**  
+"Do I have an endogeneity problem?"
+
+**2SLS vs 3SLS:**  
+"Are the stronger assumptions required for 3SLS supported, so that I can
+benefit from its potential efficiency?"
+
+Therefore, the estimator should be selected based on the underlying
+economic structure and identification strategy rather than simply
+choosing the model with the best numerical fit.
